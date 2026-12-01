@@ -2,7 +2,10 @@ import AudiobookshelfKit
 import AVFoundation
 import CoreMedia
 import Foundation
+import OSLog
 import Speech
+
+private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Rapsod", category: "TextSync")
 
 /// Rozpoznawanie mowy z czasami słów na tym Macu (etap 11): `DictationTranscriber` z ustawieniem
 /// do długich nagrań. `SpeechTranscriber` nie ma polskiego (macOS 27), dyktowanie ma i podaje
@@ -74,14 +77,67 @@ enum SpeechTranscription {
     static func transcribe(file url: URL, locale: Locale, offset: Double, duration: Double,
                            progress: @escaping @Sendable (Double) -> Void) async throws -> [TextSync.Word] {
         let transcriber = DictationTranscriber(locale: locale, preset: .timeIndexedLongDictation)
+        // Plik nadpisany w trakcie (osadzanie metadanych, scalanie do M4B — serwer kopiuje nowy plik
+        // w miejsce starego) psuje odczyt; bez tego porównania użytkownik dostałby tylko surowy
+        // kod błędu po kilku minutach pracy.
+        let before = FileStamp(url)
+        let changed = Failure(message: "Plik „\(url.lastPathComponent)” zmienił się w trakcie rozpoznawania mowy (np. przez osadzanie metadanych albo scalanie do M4B). Uruchom synchronizację ponownie, gdy zmiana się skończy.")
+        do {
+            let words = try await transcribeUnchecked(file: url, transcriber: transcriber, offset: offset, duration: duration, progress: progress)
+            if FileStamp(url) != before { throw changed }
+            return words
+        } catch let failure as Failure {
+            throw failure
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if FileStamp(url) != before { throw changed }
+            let ns = error as NSError
+            if ns.domain == NSOSStatusErrorDomain {
+                throw Failure(message: "Odczyt nagrania „\(url.lastPathComponent)” przerwał się (kod \(ns.code)\(ns.code == -39 ? ", nieoczekiwany koniec pliku" : "")). Spróbuj ponownie; jeśli błąd wraca, plik może być uszkodzony.")
+            }
+            throw error
+        }
+    }
+
+    /// Rozmiar i czas zmiany pliku — do wykrycia nadpisania w trakcie rozpoznawania.
+    private struct FileStamp: Equatable {
+        let size: Int?
+        let modified: Date?
+
+        init(_ url: URL) {
+            // `FileManager`, nie `URL.resourceValues` — te ostatnie NSURL trzyma w pamięci podręcznej.
+            let attributes = try? FileManager.default.attributesOfItem(atPath: url.path(percentEncoded: false))
+            size = (attributes?[.size] as? NSNumber)?.intValue
+            modified = attributes?[.modificationDate] as? Date
+        }
+    }
+
+    private static func transcribeUnchecked(file url: URL, transcriber: DictationTranscriber, offset: Double, duration: Double,
+                                            progress: @escaping @Sendable (Double) -> Void) async throws -> [TextSync.Word] {
         let file: AVAudioFile
         do {
             file = try AVAudioFile(forReading: url)
         } catch {
             throw Failure(message: "System nie odczyta pliku „\(url.lastPathComponent)” (\(url.pathExtension.uppercased())). Rozpoznawanie mowy obsługuje formaty AVFoundation: M4B, M4A, MP3, AAC, FLAC, WAV, AIFF.")
         }
-        let analyzer = try await SpeechAnalyzer(inputAudioFile: file, modules: [transcriber], finishAfterFile: true)
+        // Nagranie podajemy sami, buforami do zadeklarowanej długości pliku. `SpeechAnalyzer(inputAudioFile:)`
+        // czyta plik po swojemu i na plikach M4B zapisanych przez ffmpeg (osadzanie metadanych na serwerze)
+        // kończył całą pracę błędem -39 (eofErr) kilka minut przed końcem nagrania.
+        let analyzer: SpeechAnalyzer
+        let feed: AudioFeed?
+        if let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]),
+           let made = AudioFeed(file: file, format: format) {
+            analyzer = SpeechAnalyzer(modules: [transcriber])
+            feed = made
+            try await analyzer.start(inputSequence: made.stream())
+        } else {
+            analyzer = try await SpeechAnalyzer(inputAudioFile: file, modules: [transcriber], finishAfterFile: true)
+            feed = nil
+        }
+        let finishing = feed.map { _ in Task { try await analyzer.finalizeAndFinishThroughEndOfInput() } }
         return try await withTaskCancellationHandler {
+            defer { finishing?.cancel() }
             var words: [TextSync.Word] = []
             for try await result in transcriber.results where result.isFinal {
                 try Task.checkCancellation()
@@ -96,10 +152,75 @@ enum SpeechTranscription {
                 if duration > 0, last > 0 { progress(min(1, last / duration)) }
             }
             try Task.checkCancellation()
+            try await finishing?.value
+            if let error = feed?.error { throw error }
             return words
         } onCancel: {
             Task { await analyzer.cancelAndFinishNow() }
         }
+    }
+}
+
+/// Nagranie dla `SpeechAnalyzer` w formacie, którego chce rozpoznawanie, buforami na żądanie
+/// (analizator pobiera kolejny, gdy skończy poprzedni — w pamięci jest jeden bufor, nie 11 h audio).
+/// Czyta dokładnie do `file.length`, bez prośby o dane za końcem pliku.
+/// `@unchecked Sendable`: używane tylko z sekwencji wejścia, którą analizator czyta po kolei.
+private final class AudioFeed: @unchecked Sendable {
+    private let file: AVAudioFile
+    private let converter: AVAudioConverter
+    private let source: AVAudioPCMBuffer
+    private let format: AVAudioFormat
+    private static let chunk: AVAudioFrameCount = 1 << 16
+    /// Błąd odczytu albo konwersji; sekwencja wtedy się kończy, a `transcribe` go zgłasza.
+    private(set) var error: Error?
+
+    init?(file: AVAudioFile, format: AVAudioFormat) {
+        guard let converter = AVAudioConverter(from: file.processingFormat, to: format),
+              let source = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: Self.chunk) else { return nil }
+        self.file = file
+        self.converter = converter
+        self.source = source
+        self.format = format
+    }
+
+    func stream() -> AsyncStream<AnalyzerInput> {
+        AsyncStream(unfolding: { [self] in next() })
+    }
+
+    private func next() -> AnalyzerInput? {
+        guard error == nil, !Task.isCancelled, file.framePosition < file.length else { return nil }
+        let want = AVAudioFrameCount(min(Int64(Self.chunk), file.length - file.framePosition))
+        do {
+            try file.read(into: source, frameCount: want)
+        } catch let failure as NSError where failure.domain == NSOSStatusErrorDomain && failure.code == -39 {
+            // Plik krótszy niż zapisana w nim długość (spotykane w M4B zapisanych przez ffmpeg)
+            // — to koniec nagrania, nie błąd. Nadpisanie pliku w trakcie wyłapuje `transcribe`.
+            logger.info("Koniec pliku \(self.file.framePosition) z \(self.file.length) ramek — dalej nie ma dźwięku")
+            return nil
+        } catch {
+            self.error = error
+            return nil
+        }
+        guard source.frameLength > 0 else { return nil }
+        let capacity = AVAudioFrameCount(Double(source.frameLength) * format.sampleRate / file.processingFormat.sampleRate) + 1024
+        guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
+        var given = false
+        var failure: NSError?
+        let source = self.source
+        converter.convert(to: output, error: &failure) { _, status in
+            if given {
+                status.pointee = .noDataNow
+                return nil
+            }
+            given = true
+            status.pointee = .haveData
+            return source
+        }
+        if let failure {
+            error = failure
+            return nil
+        }
+        return AnalyzerInput(buffer: output)
     }
 }
 
