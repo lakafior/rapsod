@@ -1,6 +1,6 @@
 # Roadmapa
 
-Stan na 2026-11-26. Wydana wersja: 1.0.0; zbudowana 1.1.0 (etap 14), jeszcze nieopublikowana.
+Stan na 2026-12-01. Wydana wersja: 1.1.1 (poprawka synchronizacji e-booka z nagraniem).
 
 ## Zrobione
 
